@@ -5390,6 +5390,8 @@ def _prepare_html_template(
     graph: dict,
     output_dir: Path,
     language: str = "ru",
+    *,
+    portable: bool = False,
 ):
     output_dir.mkdir(parents=True, exist_ok=True)
     from app.exporters.ton_presentation import TonPresentation
@@ -5453,8 +5455,8 @@ def _prepare_html_template(
     source_health = {item.source: item for item in report.source_health}
     language = language if language in I18N else "ru"
     asset_groups = _asset_groups(report, language)
-    background = _background_config(output_dir)
-    logo = _logo_config(output_dir)
+    background = dict(BACKGROUND_DEFAULTS) if portable else _background_config(output_dir)
+    logo = {"image": "", "video": ""} if portable else _logo_config(output_dir)
     from app.aggregator.financial_operations import project_financial_operations
     financial_projection = project_financial_operations(report)
     financial_report = report.model_copy(update={"transactions": financial_projection["transactions"]})
@@ -5643,10 +5645,11 @@ def render_html_report(
 
 
 def export_html_report(report: AddressReport, graph: dict, output_dir: Path,
-                       filename: str = "report.html", language: str = "ru") -> HtmlExportResult:
+                       filename: str = "report.html", language: str = "ru",
+                       *, portable: bool = False) -> HtmlExportResult:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    template, context = _prepare_html_template(report, graph, output_dir, language)
+    template, context = _prepare_html_template(report, graph, output_dir, language, portable=portable)
     out = output_dir / filename
     temporary = out.with_name(out.name + ".tmp")
     try:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crypto-osint"
-version = "0.4.0"
+version = "0.4.1"
 description = "Crypto OSINT address and evidence-based TON NFT investigation tool"
 requires-python = ">=3.11"
 dependencies = [

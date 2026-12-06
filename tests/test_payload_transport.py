@@ -48,7 +48,7 @@ vm.createContext(c);vm.runInContext(fs.readFileSync('app/exporters/assets/payloa
 const d=c.gansarReadStoredJson(fs.readFileSync(0,'utf8'));
 process.stdout.write(JSON.stringify(d));
 '''
-        result=subprocess.run(['node','-e',script],input=packed,text=True,capture_output=True,cwd=ROOT,check=True)
+        result=subprocess.run(['node','-e',script],input=packed,encoding='utf-8',capture_output=True,cwd=ROOT,check=True)
         self.assertEqual(json.loads(result.stdout),original)
 
     def test_bundled_javascript_roundtrip_and_corruption_rejection(self):
@@ -67,7 +67,7 @@ let rejected=false;try{context.gansarReadStoredJson(bad)}catch{rejected=true}
 let nested=context.gansarReadStoredJson({provider:{__gansar_json_storage__:{data:'untrusted'}}});
 process.stdout.write(JSON.stringify({decoded,rejected,nested}));
 '''
-        result=subprocess.run(['node','-e',script],input=packed,text=True,capture_output=True,cwd=ROOT,check=True)
+        result=subprocess.run(['node','-e',script],input=packed,encoding='utf-8',capture_output=True,cwd=ROOT,check=True)
         actual=json.loads(result.stdout)
         self.assertEqual(actual['decoded'],original)
         self.assertTrue(actual['rejected'])

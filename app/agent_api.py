@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, get_args
 from urllib.parse import quote, urlsplit
@@ -16,18 +21,25 @@ from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 
 from app.aggregator.analyzer import analyze_address
 from app.attribution.normalize import canonical_address
-from app.models.report import AddressReport, Chain, SourceHealth
+from app.graph.builder import build_graph_payload
+from app.models.report import (
+    AddressReport,
+    Balance,
+    Chain,
+    SourceHealth,
+    validated_report_copy,
+)
 from app.sources.ethereum_ens import EthereumEnsSource
 from app.sources.ton_public_pages import TonviewerPublicSource
 from app.ton_nft.models import InvestigationBudget
 from app.ton_nft.service import investigate_ton_nft
 from app.utils.detect import detect_candidates
-from app.utils.security import sanitize_url
+from app.utils.security import portable_observation, sanitize_url
 
 Direction = Literal["in", "out", "self", "unknown"]
 SnapshotID = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
@@ -46,8 +58,10 @@ EXPLORERS = {
     "solana": ("https://solscan.io", "account", "tx"),
 }
 COLLECTION_SECONDS = 24
-SNAPSHOT_TTL = 15 * 60
+SNAPSHOT_TTL = 24 * 60 * 60
 MAX_SNAPSHOTS = 24
+MAX_ARTIFACT_BYTES = 24_000_000
+logger = logging.getLogger(__name__)
 
 
 class APIModel(BaseModel):
@@ -104,6 +118,28 @@ class Investigation(APIModel):
     collected_at: datetime
     sections: dict[Section, int]
     sources: list[ProviderState]
+    parent_id: SnapshotID | None = None
+
+
+class ResumeQuery(APIModel):
+    max_transactions: int = Field(default=100, ge=1, le=250)
+
+
+class BatchQuery(APIModel):
+    investigations: list[AddressQuery] = Field(min_length=1, max_length=8)
+
+
+class BatchEntry(APIModel):
+    index: int
+    status: Literal["queued", "running", "completed", "error"]
+    snapshot_id: SnapshotID | None = None
+    code: str | None = None
+
+
+class BatchState(APIModel):
+    id: SnapshotID
+    status: Literal["queued", "running", "completed", "cancelled"]
+    entries: list[BatchEntry]
 
 
 class SectionPage(APIModel):
@@ -154,6 +190,8 @@ class Snapshot:
     report: Investigation
     rows: dict[Section, list[EvidenceRow]]
     expires: float
+    native: AddressReport
+    graph: dict
 
 
 def _link(chain: Chain, value: str, *, transaction: bool = False) -> str:
@@ -208,6 +246,29 @@ def _amount(item) -> str | None:
     if datum is None:
         datum = item.amount
     return str(datum) if datum is not None else None
+
+
+def _balance_details(item: Balance) -> dict[str, JsonValue]:
+    wei = item.raw.get("wei")
+    if (
+        item.source
+        in {
+            "ethereum_rpc",
+            "bsc_rpc",
+            "polygon_rpc",
+            "arbitrum_rpc",
+            "optimism_rpc",
+            "avalanche_rpc",
+        }
+        and type(wei) is int
+        and 0 <= wei < 2**256
+    ):
+        return {
+            "asset": item.asset,
+            "amount": format(Decimal(f"{wei}e-18"), "f"),
+            "amount_wei": str(wei),
+        }
+    return {"asset": item.asset, "amount": _amount(item)}
 
 
 def _graph_rows(graph: dict) -> list[EvidenceRow]:
@@ -267,7 +328,7 @@ def project_report(
                 item.source,
                 url=item.url,
                 key=f"{item.address}:{item.asset}",
-                details={"asset": item.asset, "amount": _amount(item)},
+                details=_balance_details(item),
             )
             for item in report.balances[:100]
         ],
@@ -448,27 +509,97 @@ def _status(report: AddressReport, rows: dict[Section, list[EvidenceRow]]) -> st
 
 
 class InvestigationStore:
-    def __init__(self) -> None:
+    def __init__(self, path: Path | None = None) -> None:
         self.items: OrderedDict[str, Snapshot] = OrderedDict()
         self.slots = asyncio.Semaphore(2)
+        self.path = path
+        self.jobs: OrderedDict[str, BatchState] = OrderedDict()
+        self.tasks: set[asyncio.Task] = set()
 
     def get(self, snapshot_id: str) -> Snapshot:
         result = self.items.get(snapshot_id)
-        if result is None or result.expires <= time.monotonic():
+        if result is None and self.path is not None:
+            file = self.path / f"{snapshot_id}.json"
+            try:
+                if file.stat().st_size <= MAX_ARTIFACT_BYTES:
+                    saved = json.loads(file.read_bytes())
+                    report = Investigation.model_validate(saved["report"])
+                    if report.id == snapshot_id and saved["expires"] > time.time():
+                        result = Snapshot(
+                            report,
+                            {},
+                            saved["expires"],
+                            AddressReport.model_validate(saved["native"]),
+                            saved["graph"],
+                        )
+                        result.rows.update(
+                            project_report(
+                                result.native,
+                                result.graph,
+                                report.chains,
+                                max_transactions=report.sections[Section.TRANSACTIONS],
+                            )
+                        )
+                        self._remember(result)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise InvestigationError(503, "snapshot-storage-unavailable") from None
+            except (KeyError, TypeError, ValueError):
+                raise InvestigationError(502, "snapshot-corrupt") from None
+        if result is None or result.expires <= time.time():
             self.items.pop(snapshot_id, None)
             raise InvestigationError(404, "snapshot-not-found")
         return result
 
     def save(self, snapshot: Snapshot) -> None:
+        if self.path is not None:
+            self.path.mkdir(parents=True, exist_ok=True)
+            saved = {
+                "report": snapshot.report.model_dump(mode="json"),
+                "expires": snapshot.expires,
+                "native": snapshot.native.model_dump(mode="json"),
+                "graph": snapshot.graph,
+            }
+            data = json.dumps(saved, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+            if len(data) > MAX_ARTIFACT_BYTES:
+                raise InvestigationError(413, "snapshot-too-large")
+            target = self.path / f"{snapshot.report.id}.json"
+            pending = self.path / f"{snapshot.report.id}.tmp"
+            try:
+                pending.write_bytes(data)
+                pending.replace(target)
+            finally:
+                pending.unlink(missing_ok=True)
+            files = sorted(
+                (
+                    file
+                    for file in self.path.glob("*.json")
+                    if re.fullmatch(r"[a-f0-9]{32}\.json", file.name)
+                ),
+                key=lambda file: file.stat().st_mtime,
+            )
+            for old in files[:-MAX_SNAPSHOTS]:
+                old.unlink(missing_ok=True)
+                self.items.pop(old.stem, None)
+        self._remember(snapshot)
+
+    def _remember(self, snapshot: Snapshot) -> None:
         self.items[snapshot.report.id] = snapshot
         while len(self.items) > MAX_SNAPSHOTS:
             self.items.popitem(last=False)
 
 
-store = InvestigationStore()
+store = InvestigationStore(
+    Path(os.getenv("GANSAR_API_STATE_DIR") or Path.home() / ".gansar" / "api-snapshots")
+)
 router = APIRouter(
     prefix="/v2",
-    responses={status: {"model": APIError} for status in (404, 422, 429, 502, 504)},
+    responses={
+        status: {"model": APIError} for status in (404, 413, 422, 429, 502, 503, 504)
+    },
 )
 
 
@@ -505,6 +636,12 @@ async def capabilities() -> Capabilities:
     "/investigations", status_code=201, operation_id="gansar_investigate_address"
 )
 async def investigate(query: AddressQuery) -> Investigation:
+    return await _investigate(query)
+
+
+async def _investigate(
+    query: AddressQuery, previous: Snapshot | None = None
+) -> Investigation:
     address, chains = _target(query)
     checkpoint = None
 
@@ -523,8 +660,14 @@ async def investigate(query: AddressQuery) -> Investigation:
             budget_seconds=collection_seconds + 4,
             deadline=asyncio.get_running_loop().time() + collection_seconds,
             on_collected=save_checkpoint,
+            initial_report=previous.native.model_copy(deep=True) if previous else None,
+            continuous=previous is not None,
+            incremental=previous is not None,
         )
     except InvestigationError as error:
+        checkpoint = checkpoint or (
+            previous.native.model_copy(deep=True) if previous else None
+        )
         if error.code != "collection-timeout" or (
             checkpoint is None and chains != ["ton"]
         ):
@@ -559,9 +702,147 @@ async def investigate(query: AddressQuery) -> Investigation:
             ProviderState(source=item.source, status=item.status)
             for item in report.source_health[:100]
         ],
+        parent_id=previous.report.id if previous else None,
     )
-    store.save(Snapshot(root, rows, time.monotonic() + SNAPSHOT_TTL))
+    clean_report = validated_report_copy(report)
+    clean_graph = portable_observation(graph)
+    try:
+        store.save(
+            Snapshot(root, rows, time.time() + SNAPSHOT_TTL, clean_report, clean_graph)
+        )
+    except OSError:
+        raise InvestigationError(503, "snapshot-storage-unavailable") from None
     return root
+
+
+@router.post(
+    "/investigations/{snapshot_id}/resume",
+    status_code=201,
+    operation_id="gansar_resume_investigation",
+)
+async def resume_investigation(
+    snapshot_id: SnapshotID, query: ResumeQuery
+) -> Investigation:
+    previous = store.get(snapshot_id)
+    return await _investigate(
+        AddressQuery(
+            address=previous.report.address,
+            chains=previous.report.chains,
+            max_transactions=query.max_transactions,
+        ),
+        previous,
+    )
+
+
+async def _run_batch(batch: BatchState, request: BatchQuery) -> None:
+    batch.status = "running"
+    try:
+        for item, query in zip(batch.entries, request.investigations, strict=True):
+            item.status = "running"
+            try:
+                result = await _investigate(query)
+            except InvestigationError as error:
+                item.code = error.code
+                item.status = "error"
+            except Exception as error:  # noqa: BLE001 - a crashed collector must not strand the batch.
+                logger.warning(
+                    "Batch entry %d failed (%s)", item.index, type(error).__name__
+                )
+                item.code = "collection-failed"
+                item.status = "error"
+            else:
+                item.snapshot_id = result.id
+                item.status = "completed"
+        batch.status = "completed"
+    except asyncio.CancelledError:
+        batch.status = "cancelled"
+        raise
+
+
+@router.post("/batches", status_code=202, operation_id="gansar_start_batch")
+async def start_batch(query: BatchQuery) -> BatchState:
+    if len(store.tasks) >= 2:
+        raise InvestigationError(429, "batch-capacity")
+    key = uuid4().hex
+    result = BatchState(
+        id=key,
+        status="queued",
+        entries=[
+            BatchEntry(index=index, status="queued")
+            for index, _ in enumerate(query.investigations)
+        ],
+    )
+    store.jobs[key] = result
+    while len(store.jobs) > MAX_SNAPSHOTS:
+        finished = next(
+            (
+                job
+                for job, state in store.jobs.items()
+                if state.status in {"completed", "cancelled"}
+            ),
+            None,
+        )
+        if finished is None:
+            break
+        store.jobs.pop(finished)
+    task = asyncio.create_task(_run_batch(result, query))
+    store.tasks.add(task)
+    task.add_done_callback(store.tasks.discard)
+    return result
+
+
+@router.get("/batches/{batch_id}", operation_id="gansar_batch_status")
+async def batch_status(batch_id: SnapshotID) -> BatchState:
+    try:
+        return store.jobs[batch_id]
+    except KeyError:
+        raise InvestigationError(404, "batch-not-found") from None
+
+
+@router.get(
+    "/investigations/{snapshot_id}/export",
+    operation_id="gansar_export_snapshot",
+    response_class=Response,
+    responses={200: {"content": {"text/html": {}, "application/pdf": {}}}},
+)
+async def export_snapshot(
+    snapshot_id: SnapshotID,
+    format: Literal["html", "pdf"] = "html",
+    language: Literal["ru", "en"] = "ru",
+) -> Response:
+    from app.exporters.html_exporter import export_html_report
+    from app.exporters.pdf_exporter import export_pdf_report_from_html
+
+    snapshot = store.get(snapshot_id)
+    with TemporaryDirectory(prefix="gansar-http-export-") as directory:
+        root = Path(directory)
+        graph = snapshot.graph or build_graph_payload(snapshot.native)
+        html = await asyncio.to_thread(
+            export_html_report,
+            snapshot.native,
+            graph,
+            root,
+            language=language,
+            portable=True,
+        )
+        artifact = html.output_path
+        media_type = "text/html"
+        if format == "pdf":
+            pdf = await export_pdf_report_from_html(artifact, root)
+            if not pdf.rendered:
+                raise InvestigationError(503, "pdf-renderer-unavailable")
+            artifact = pdf.output_path
+            media_type = "application/pdf"
+        if artifact.stat().st_size > MAX_ARTIFACT_BYTES:
+            raise InvestigationError(413, "export-too-large")
+        return Response(
+            artifact.read_bytes(),
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="gansar-{snapshot_id}.{format}"',
+                "Cache-Control": "private, no-store",
+            },
+        )
 
 
 @router.get("/investigations/{snapshot_id}", operation_id="gansar_investigation")
@@ -710,7 +991,7 @@ async def handle_validation_error(
     return JSONResponse({"code": "invalid-request"}, status_code=422)
 
 
-api = FastAPI(title="Gansar Agent API", version="0.4.0")
+api = FastAPI(title="Gansar Agent API", version="0.4.1")
 api.add_exception_handler(InvestigationError, handle_investigation_error)
 api.add_exception_handler(RequestValidationError, handle_validation_error)
 api.include_router(router)

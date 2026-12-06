@@ -1,5 +1,8 @@
+import asyncio
 import unittest
 from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import get_args
 from unittest.mock import AsyncMock, patch
 
@@ -241,6 +244,104 @@ class AgentApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/v2/investigations/" + "0" * 32)
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.json(), {"code": "snapshot-not-found"})
+
+    async def test_batch_keeps_success_after_address_error(self):
+        report = AddressReport(target_address=ADDRESS, detected_chains=["eth"])
+        with patch.object(
+            agent_api, "analyze_address", new=AsyncMock(return_value=(report, {}))
+        ):
+            your_batch = await self.client.post(
+                "/v2/batches",
+                json={
+                    "investigations": [
+                        {"address": "invalid-address", "chains": ["eth"]},
+                        {"address": ADDRESS, "chains": ["eth"]},
+                    ]
+                },
+            )
+            self.assertEqual(your_batch.status_code, 202)
+            path = f"/v2/batches/{your_batch.json()['id']}"
+            async with asyncio.timeout(3):
+                while (batch := (await self.client.get(path)).json())[
+                    "status"
+                ] != "completed":
+                    await asyncio.sleep(0.01)
+        first, second = batch["entries"]
+        self.assertEqual(
+            (first["status"], first["code"]), ("error", "invalid-address-for-chains")
+        )
+        self.assertEqual(second["status"], "completed")
+        self.assertEqual(
+            (
+                await self.client.get(f"/v2/investigations/{second['snapshot_id']}")
+            ).status_code,
+            200,
+        )
+
+    async def test_saved_snapshot_can_be_resumed_and_exported_by_new_store(self):
+        report = AddressReport(
+            target_address=ADDRESS,
+            detected_chains=["eth"],
+            balances=[
+                Balance(
+                    chain="eth",
+                    address=ADDRESS,
+                    asset="ETH",
+                    amount=1,
+                    source="ethereum_rpc",
+                    raw={"wei": 1000000000000000123},
+                )
+            ],
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            with (
+                patch.object(agent_api, "store", agent_api.InvestigationStore(path)),
+                patch.object(
+                    agent_api,
+                    "analyze_address",
+                    new=AsyncMock(return_value=(report, {})),
+                ),
+            ):
+                initial = await self.client.post(
+                    "/v2/investigations", json={"address": ADDRESS, "chains": ["eth"]}
+                )
+            self.assertEqual(initial.status_code, 201)
+            uri = f"/v2/investigations/{initial.json()['id']}"
+            with (
+                patch.object(agent_api, "store", agent_api.InvestigationStore(path)),
+                patch.object(
+                    agent_api,
+                    "analyze_address",
+                    new=AsyncMock(return_value=(report, {})),
+                ) as collect,
+                patch(
+                    "app.exporters.html_exporter._background_config"
+                ) as local_background,
+                patch("app.exporters.html_exporter._logo_config") as local_logo,
+            ):
+                restored = await self.client.get(f"{uri}/sections/balances")
+                resumed = await self.client.post(
+                    f"{uri}/resume", json={"max_transactions": 5}
+                )
+                exported = await self.client.get(
+                    f"{uri}/export?format=html&language=en"
+                )
+            self.assertEqual(restored.json()["total"], 1)
+            self.assertEqual(
+                restored.json()["rows"][0]["details"]["amount"], "1.000000000000000123"
+            )
+            self.assertEqual(resumed.status_code, 201)
+            self.assertEqual(resumed.json()["parent_id"], initial.json()["id"])
+            self.assertNotEqual(resumed.json()["id"], initial.json()["id"])
+            options = collect.await_args.kwargs
+            self.assertEqual(options["initial_report"].target_address, ADDRESS)
+            self.assertTrue(options["incremental"] and options["continuous"])
+            self.assertEqual(exported.status_code, 200)
+            self.assertTrue(exported.headers["content-type"].startswith("text/html"))
+            self.assertIn(ADDRESS, exported.text)
+            local_background.assert_not_called()
+            local_logo.assert_not_called()
 
     async def test_nft_owner_is_released_only_after_native_verification(self):
         nft = "0:" + "1" * 64
